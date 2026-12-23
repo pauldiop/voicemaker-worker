@@ -10,6 +10,14 @@ import torch
 
 _QWEN_MODEL = None
 _WOLOF_BUNDLE = None
+_MMS_CACHE: dict[str, tuple] = {}
+
+MMS_LANGUAGE_MODELS = {
+    "ff": "facebook/mms-tts-ful",
+    "yo": "facebook/mms-tts-yor",
+    "sw": "facebook/mms-tts-swh",
+    "ln": "khof312/mms-tts-lin",
+}
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 DTYPE = torch.bfloat16 if (DEVICE == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16 if DEVICE == "cuda" else torch.float32
@@ -34,7 +42,6 @@ def chunk_text(text: str, max_chars: int = 380) -> list[str]:
                 if len(sent) <= max_chars:
                     current = sent
                 else:
-                    # Hard wrap very long run-on sentences at word boundaries
                     words = sent.split()
                     buf = ""
                     for w in words:
@@ -71,13 +78,22 @@ def _load_wolof_tts():
         processor = SpeechT5Processor.from_pretrained(model_id)
         model = SpeechT5ForTextToSpeech.from_pretrained(model_id).to(DEVICE)
         vocoder = SpeechT5HifiGan.from_pretrained("microsoft/speecht5_hifigan").to(DEVICE)
-        # Deterministic neutral speaker embedding (512-d) normalized for SpeechT5
         gen = torch.Generator().manual_seed(42)
         speaker_emb = torch.randn((1, 512), generator=gen)
         speaker_emb = speaker_emb / speaker_emb.norm(dim=-1, keepdim=True)
         speaker_emb = speaker_emb.to(DEVICE)
         _WOLOF_BUNDLE = (processor, model, vocoder, speaker_emb, model_id)
     return _WOLOF_BUNDLE
+
+
+def _load_mms_vits(lang_code: str):
+    model_id = MMS_LANGUAGE_MODELS[lang_code]
+    if model_id not in _MMS_CACHE:
+        from transformers import AutoTokenizer, VitsModel
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        model = VitsModel.from_pretrained(model_id).to(DEVICE)
+        _MMS_CACHE[model_id] = (tokenizer, model, model_id)
+    return _MMS_CACHE[model_id]
 
 
 def _encode_mp3_loudnorm(wav_samples: np.ndarray, sample_rate: int) -> tuple[bytes, float]:
@@ -114,15 +130,35 @@ def synthesize(
     voice_id: str = "news_anchor_fr_en",
     instruct: str = "",
 ) -> dict:
-    """Synthesize FR, EN, or Wolof text into loudness-normalized MP3 (base64)."""
+    """Synthesize FR, EN, WO, FF, YO, SW, or LN text into loudness-normalized MP3 (base64)."""
     lang = (language or "fr").lower().strip()
     chunks = chunk_text(text)
+
+    if lang in MMS_LANGUAGE_MODELS:
+        tokenizer, model, model_id = _load_mms_vits(lang)
+        sr = int(getattr(model.config, "sampling_rate", 16000))
+        pause = np.zeros(int(sr * 0.25), dtype=np.float32)
+        parts: list[np.ndarray] = []
+        with torch.inference_mode():
+            for chunk in chunks:
+                inputs = tokenizer(chunk, return_tensors="pt").to(DEVICE)
+                waveform = model(**inputs).waveform
+                parts.append(waveform.squeeze().detach().cpu().numpy().astype(np.float32))
+                parts.append(pause)
+        full_wav = np.concatenate(parts) if parts else np.zeros(sr, dtype=np.float32)
+        mp3_bytes, duration = _encode_mp3_loudnorm(full_wav, sr)
+        return {
+            "audio_base64": base64.b64encode(mp3_bytes).decode("ascii"),
+            "duration_seconds": duration,
+            "model_used": model_id,
+            "language": lang,
+        }
 
     if lang == "wo":
         processor, model, vocoder, speaker_emb, model_id = _load_wolof_tts()
         sr = 16000
         pause = np.zeros(int(sr * 0.25), dtype=np.float32)
-        parts: list[np.ndarray] = []
+        parts = []
         with torch.inference_mode():
             for chunk in chunks:
                 inputs = processor(text=chunk, return_tensors="pt").to(DEVICE)
